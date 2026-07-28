@@ -39,57 +39,52 @@ From **CONTRACT_VERSION 4**, every stream may carry an optional bounded key-valu
 (`metadata: Option<Map<Bytes, Bytes>>`) for rich integration data such as invoice IDs,
 project codes, and external reference URIs.
 
-#### API
+#### API Entrypoints & Types
 
-| Entrypoint                       | Description                                                         |
-|----------------------------------|---------------------------------------------------------------------|
-| `create_stream(…, metadata)`     | Pass `Some(map)` to attach metadata at creation, or `None` to omit. |
-| `get_stream_metadata(stream_id)` | Returns `Option<Map<Bytes, Bytes>>`. Permissionless read.           |
-
-Metadata is also propagated through `create_streams`, `create_streams_relative`,
-`create_streams_partial`, and `create_stream_from_template` via the `metadata` field on
-`CreateStreamParams` / `CreateStreamRelativeParams`.
-
-#### Bounds (enforced at `create_stream` time — `ContractError::MetadataTooLarge` on violation)
-
-| Bound                                       | Constant                   | Value |
-|---------------------------------------------|----------------------------|-------|
-| Maximum key-value pair count                | `MAX_METADATA_KEYS`        | 8     |
-| Maximum aggregate (all keys + values) bytes | `MAX_METADATA_BYTES`       | 512   |
-| Maximum single key length                   | `MAX_METADATA_KEY_BYTES`   | 32    |
-| Maximum single value length                 | `MAX_METADATA_VALUE_BYTES` | 128   |
-
-#### Invariants
-
-- Validated entirely at creation time; **immutable post-creation**.
-- Stream ID is **not allocated** if metadata validation fails (no partial state written).
-- No token movement occurs if metadata validation fails.
-- `StreamCreated` event includes the `metadata` field for indexer consumption.
-
-#### Compatibility rules (which operations preserve metadata)
-
-Metadata is written once at stream creation and **never mutated** by any subsequent
-operation. The table below documents which entry-points preserve the metadata map
-and which are unaffected (metadata is not read or written):
-
-| Operation | Metadata behavior |
+| Entrypoint / Struct | Description |
 |---|---|
-| `pause_stream` / `resume_stream` | Unchanged — metadata is not read or written. |
-| `cancel_stream` | Unchanged — metadata persists in storage for post-terminal queries. |
-| `withdraw` / `batch_withdraw` | Unchanged — withdrawal only touches `withdrawn_amount`. |
-| `top_up_stream` | Unchanged — only `deposit_amount` is modified. |
-| `update_rate_per_second` / `decrease_rate_per_second` | Unchanged — rate fields are modified; metadata is untouched. |
-| `extend_stream_end_time` | Unchanged — `end_time` and `deposit_amount` are modified. |
-| `shorten_stream_end_time` | Unchanged — schedule fields modified; metadata untouched. |
-| `create_stream_offer` | **Set on offer** — validated and stored on pending offer. |
-| `accept_stream_offer` | **Copied** — offer metadata becomes stream metadata. |
-| `reject_stream_offer` / `cancel_stream_offer` | Unaffected — no stream created. |
-| `set_auto_renew` / `get_auto_renew` | Unchanged — auto-renew flag only. |
-| `transfer_sender` | Unchanged — only the `sender` field is rotated. |
-| `update_recipient` | Unchanged — only the `recipient` field is rotated. |
-| `delegate_recipient_share` | Unchanged — delegation splits the rate, not metadata. |
-| `clone_stream` | **Inherited** — the cloned stream receives `source.metadata.clone()`. |
-| `create_stream_from_template` | **Passed through** — caller-supplied metadata is validated and stored. |
+| `create_stream(…, metadata)` | Pass `Some(map)` to attach metadata at creation, or `None` to omit. |
+| `get_stream_metadata(stream_id)` | Permissionless read: returns `Option<Map<Bytes, Bytes>>`. Returns `ContractError::StreamNotFound` for invalid IDs. |
+| `CreateStreamParams.metadata` | Field on batch entrypoint params struct (`create_streams`, `create_streams_partial`). |
+| `CreateStreamRelativeParams.metadata` | Field on relative batch entrypoint params struct (`create_streams_relative`). |
+| `create_stream_from_template(…, metadata)` | Attaches caller-supplied metadata when instantiating a schedule template. |
+| `StreamCreated.metadata` | Emitted in the `StreamCreated` event for off-chain indexer consumption. |
+
+#### Size Bounds & Validation Fail-Fast Rules
+
+Validation is executed via `validate_metadata()` at creation time before any state or counter mutation. Any violation immediately reverts the call with `ContractError::MetadataTooLarge` (code 32).
+
+| Bound | Constant | Value | Enforcement Rule |
+|---|---|---|---|
+| Maximum key-value pair count | `MAX_METADATA_KEYS` | 8 | `metadata.len() <= 8` |
+| Maximum single key length | `MAX_METADATA_KEY_BYTES` | 32 | `key.len() <= 32` |
+| Maximum single value length | `MAX_METADATA_VALUE_BYTES` | 128 | `value.len() <= 128` |
+| Maximum aggregate byte size | `MAX_METADATA_BYTES` | 512 | `sum(key.len() + val.len()) <= 512` |
+
+##### Fail-Fast & Validation Sequence
+1. Check key count: `metadata.len() <= 8`.
+2. Iterative entry check: verify each key length <= 32 and each value length <= 128.
+3. Accumulate byte count using checked addition (`checked_add`): fails on overflow or if total > 512 bytes.
+4. **Fail-Before-Allocate Guarantee**: If validation fails, no stream ID counter is incremented, no storage key is written, and no tokens are transferred.
+
+#### Edge Cases & Key-Value Semantics
+
+- **SDK Map Deduplication**: `soroban_sdk::Map` enforces unique keys. If duplicate keys are added, `Map::set` overwrites the existing value. Validation operates on the final deduplicated map state.
+- **Zero-Length Entries**: Empty keys (`b""`) and empty values (`b""`) are syntactically valid and permitted as long as total size bounds are respected.
+- **None vs Empty Map (`Some({})`)**: Both are stored in persistent storage. `None` consumes minimal XDR bytes. `Some(Map::new())` round-trips as `Some(Map::new())` with `len() == 0`.
+
+#### Lifecycle Immutability & Inter-entrypoint Rules
+
+- **Post-Creation Immutability**: Metadata is written once in `persist_new_stream`. All state-mutating entrypoints (`pause_stream`, `resume_stream`, `cancel_stream`, `withdraw`, `update_rate_per_second`, `decrease_rate_per_second`, `top_up_stream`, `extend_stream_end_time`, `shorten_stream_end_time`, `set_auto_renew`, `renew_stream`) leave `stream.metadata` untouched.
+- **Storage Cleanup**: Calling `close_completed_stream` purges the underlying `Stream` persistent storage key, freeing the metadata entry from ledger storage. Subsequent calls to `get_stream_metadata` return `ContractError::StreamNotFound`.
+- **Cloned Streams (`clone_stream`)**: Cloning a stream **resets metadata to `None`** on the newly created stream to prevent accidental duplication of single-use invoice IDs or URIs. The source stream retains its original metadata.
+- **Batch Isolation (`create_streams_partial`)**: In partial batch creation, if an entry fails metadata validation with `MetadataTooLarge`, that specific entry returns `{ success: false, stream_id: None, error: Some(32) }`, while valid entries in the same batch are successfully created.
+
+#### Storage, Gas, & Upgrade Compatibility
+
+- **Storage Key**: Stored as part of the `Stream` struct under `DataKey::Stream(u64)` in persistent storage with standard threshold TTL bumps.
+- **WASM Upgrade Safety**: Pre-v4 streams stored prior to metadata support deserialize cleanly with `metadata: None`. Upgrading contract WASM is fully backward compatible.
+- **Gas Impact**: Bounded at 8 keys / 512 aggregate bytes to ensure negligible CPU and storage footprint overhead during stream creation and queries.
 
 #### Example (Rust client)
 
@@ -372,6 +367,22 @@ balance or allowance is insufficient, the call returns the dedicated
 `ContractError::AutoRenewFundingUnavailable` error and creates no new stream or event.
 Token transfer failures are atomic as well: state, liabilities, and the opt-in revert
 together with the failed transaction.
+
+### Bounded recipient-share delegation
+
+`delegate_recipient_share(stream_id, recipient, share_bps, new_recipient)` lets the
+current recipient split a bounded basis-point share of future linear accrual into a
+new child stream for `new_recipient`.
+
+Security and accounting rules:
+
+- Only the current `recipient` may authorize the split.
+- `share_bps` must be in `1..=10000`, and the computed child rate must be positive and strictly less than the parent rate.
+- Self-delegation is rejected, and `new_recipient` must not already appear in the bounded parent chain.
+- Child streams increment `delegation_depth`; delegation is rejected once depth reaches `MAX_DELEGATION_DEPTH` (3).
+- The parent is checkpointed at the current ledger timestamp before its rate is reduced, preserving all already-accrued and already-withdrawn entitlement.
+- The child stream starts at the checkpoint timestamp and receives only the delegated future accrual. No hostnames, off-chain identifiers, or private metadata are introduced by the delegation event.
+- The child is indexed for both `new_recipient` and the original sender portfolio, so it behaves as an independent stream for reads and later withdrawals.
 
 ### Cancellation Semantics (Issue Scope)
 
@@ -2492,13 +2503,64 @@ Fluxora supports multi-recipient pooled streams where multiple beneficiaries rec
 
 ### `create_pooled_stream`
 
-Creates a pooled stream. The `recipients` list takes pairs of `(Address, u32)` defining the recipient and their share weight. The maximum number of recipients is `MAX_POOL_RECIPIENTS` (100). The stream operates similarly to a single-recipient stream, but its `is_pooled` flag is set to true.
+Creates a pooled stream from one sender-funded deposit:
+
+```rust
+create_pooled_stream(
+    env,
+    sender,
+    recipients: Vec<(Address, u32)>,
+    deposit_amount,
+    rate_per_second,
+    start_time,
+    cliff_time,
+    end_time,
+    withdraw_dust_threshold,
+    memo,
+    kind,
+)
+```
+
+Each `recipients` entry is an `(Address, u32)` share-weight pair. Weights do
+not need to sum to 10,000; each member receives `member_weight / total_weight`
+of the pool's accrued amount. The recipient table is stored persistently under
+`DataKey::PooledStreamShares(stream_id)`.
+
+Validation keeps creation cost and accounting predictable:
+
+- The recipient table must be non-empty and no longer than `MAX_POOL_RECIPIENTS` (100).
+- Each share weight must be non-zero.
+- Duplicate recipient addresses are rejected, so each member has one independent withdrawal ledger.
+- The share total is computed with checked arithmetic.
+- Standard stream amount, rate, cliff, start, end, pause, memo, and token-pull validation still applies.
+
+The base `Stream` record is marked with `is_pooled = Some(true)` and uses the
+sender as the aggregate internal recipient. Individual beneficiary rights live
+only in the pooled-share table, and recipients are also indexed in
+`RecipientStreams` for discoverability.
 
 ### `withdraw_from_pool`
 
-Withdrawals from a pooled stream are independent. When a recipient calls `withdraw_from_pool(stream_id, caller)`, the contract calculates the total accrued tokens and multiplies by the caller's proportional share `(caller_share / total_shares)`. The contract independently tracks withdrawn amounts for each pool member using `DataKey::PooledStreamWithdrawn`.
+Withdrawals from a pooled stream are independent. When a recipient calls
+`withdraw_from_pool(stream_id, caller)`, the contract:
 
-**Rounding:** The calculation uses strict integer math (`checked_mul` followed by `checked_div`), rounding down on remainders to avoid over-withdrawing the pool's deposit.
+- Requires authorization from `caller`.
+- Verifies the stream is pooled and active or terminal-withdrawable.
+- Walks the bounded share table to find the caller's share.
+- Uses `accrual::calculate_accrued_amount_checkpointed` to compute total pool accrual.
+- Applies the caller's fraction with `checked_mul` followed by `checked_div`.
+- Subtracts the caller's prior withdrawals from `DataKey::PooledStreamWithdrawn(stream_id, caller)`.
+
+**Rounding:** Integer division rounds down. This intentionally favors the pool
+over any single member and prevents over-paying a recipient. Small residual
+rounding dust may remain in the contract until existing close/sweep handling is
+used.
+
+**Security notes:** Pooled withdrawal stores per-recipient withdrawn amounts,
+but keeps aggregate `stream.withdrawn_amount` updated for lifecycle and
+liability accounting. No internal query text, off-chain data, or private
+metadata is exposed by pooled accounting; only addresses and integer shares
+provided by the sender are persisted.
 
 
 ## Additional view entrypoints (v9+)

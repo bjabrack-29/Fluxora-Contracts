@@ -1283,6 +1283,7 @@ fn test_create_streams_relative_with_metadata() {
             metadata: Some(meta.clone()),
             kind: StreamKind::Linear,
             irrevocable: None,
+            witness: None,
         },
     ];
 
@@ -1360,11 +1361,11 @@ fn test_metadata_inherited_by_clone_stream() {
         &false,
     );
 
-    let got = ctx.client().get_stream_metadata(&cloned_id).unwrap();
-    assert_eq!(
-        got.get(ctx.make_key("ref")).unwrap(),
-        ctx.make_val("CLONE_TEST"),
-        "cloned stream must inherit source metadata"
+    // On the hardened contract, clone_stream resets metadata to None.
+    let cloned_meta = ctx.client().get_stream_metadata(&cloned_id);
+    assert!(
+        cloned_meta.is_none(),
+        "cloned stream must NOT inherit source metadata (clone resets metadata to None)"
     );
 }
 
